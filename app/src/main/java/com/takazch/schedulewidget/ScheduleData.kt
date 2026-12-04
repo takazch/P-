@@ -1,9 +1,18 @@
 package com.takazch.schedulewidget
 
+import android.Manifest
+import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
+import android.provider.CalendarContract
+import androidx.core.content.ContextCompat
 import com.google.gson.Gson
 import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
+import java.time.temporal.TemporalAdjusters
 import org.json.JSONObject
 
 data class BellPeriod(
@@ -23,7 +32,15 @@ data class WidgetColors(
 data class AppSettings(
     val isDarkTheme: Boolean = true,
     val accentHex: String = "#E11D48",
-    val colors: WidgetColors = WidgetColors()
+    val colors: WidgetColors = WidgetColors(),
+    val autoSyncCalendar: Boolean = false,
+    val calendarId: Long? = null // null = все календари пользователя
+)
+
+data class DeviceCalendarInfo(
+    val id: Long,
+    val title: String,
+    val accountName: String
 )
 
 object ScheduleRepository {
@@ -88,19 +105,173 @@ object ScheduleRepository {
             "-"
         ),
         DayOfWeek.SATURDAY to listOf(
-            "-",
-            "-",
-            "-",
-            "-",
-            "-",
-            "-",
+            "Физическая культура",
+            "Английский язык / Робототехника",
+            "Литература",
+            "Русский язык",
+            "Обществознание",
+            "Русский язык",
             "-"
         )
     )
 
+    private val workingDays = listOf(
+        DayOfWeek.MONDAY,
+        DayOfWeek.TUESDAY,
+        DayOfWeek.WEDNESDAY,
+        DayOfWeek.THURSDAY,
+        DayOfWeek.FRIDAY,
+        DayOfWeek.SATURDAY
+    )
+
     private val gson = Gson()
 
+    fun hasCalendarPermission(context: Context): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CALENDAR
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun getAvailableCalendars(context: Context): List<DeviceCalendarInfo> {
+        if (!hasCalendarPermission(context)) return emptyList()
+        val result = mutableListOf<DeviceCalendarInfo>()
+        val projection = arrayOf(
+            CalendarContract.Calendars._ID,
+            CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
+            CalendarContract.Calendars.ACCOUNT_NAME
+        )
+        try {
+            context.contentResolver.query(
+                CalendarContract.Calendars.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${CalendarContract.Calendars.CALENDAR_DISPLAY_NAME} ASC"
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndexOrThrow(CalendarContract.Calendars._ID)
+                val nameIdx = cursor.getColumnIndexOrThrow(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME)
+                val accIdx = cursor.getColumnIndexOrThrow(CalendarContract.Calendars.ACCOUNT_NAME)
+                while (cursor.moveToNext()) {
+                    result.add(
+                        DeviceCalendarInfo(
+                            id = cursor.getLong(idIdx),
+                            title = cursor.getString(nameIdx).orEmpty().ifBlank { "Без названия" },
+                            accountName = cursor.getString(accIdx).orEmpty()
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        return result
+    }
+
+    /**
+     * Тянет события календаря на текущую учебную неделю (Пн–Сб) и раскладывает по 7 слотам уроков.
+     * Если событий в календаре нет — сохраняет fallback (текущее расписание или шаблон 10Г).
+     */
+    fun syncScheduleFromCalendar(
+        context: Context,
+        calendarId: Long? = null,
+        referenceDate: LocalDate = LocalDate.now()
+    ): Map<DayOfWeek, List<String>> {
+        val currentOrTemplate = loadLocalSchedule(context)
+        if (!hasCalendarPermission(context)) return currentOrTemplate
+
+        val zone = ZoneId.systemDefault()
+        val monday = referenceDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        val saturdayEnd = monday.plusDays(6).atStartOfDay(zone).toInstant().toEpochMilli()
+        val mondayStart = monday.atStartOfDay(zone).toInstant().toEpochMilli()
+
+        val groupedByDay = mutableMapOf<DayOfWeek, MutableList<Pair<LocalTime, String>>>().apply {
+            workingDays.forEach { put(it, mutableListOf()) }
+        }
+
+        val uriBuilder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(uriBuilder, mondayStart)
+        ContentUris.appendId(uriBuilder, saturdayEnd)
+
+        val projection = arrayOf(
+            CalendarContract.Instances.TITLE,
+            CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.CALENDAR_ID
+        )
+
+        val selection = if (calendarId != null) {
+            "${CalendarContract.Instances.CALENDAR_ID} = ?"
+        } else {
+            null
+        }
+        val selectionArgs = if (calendarId != null) {
+            arrayOf(calendarId.toString())
+        } else {
+            null
+        }
+
+        var foundAnyEvent = false
+
+        try {
+            context.contentResolver.query(
+                uriBuilder.build(),
+                projection,
+                selection,
+                selectionArgs,
+                "${CalendarContract.Instances.BEGIN} ASC"
+            )?.use { cursor ->
+                val titleIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.TITLE)
+                val beginIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.BEGIN)
+                while (cursor.moveToNext()) {
+                    val title = cursor.getString(titleIdx)?.trim().orEmpty()
+                    if (title.isEmpty()) continue
+
+                    val zdt = Instant.ofEpochMilli(cursor.getLong(beginIdx)).atZone(zone)
+                    val day = zdt.dayOfWeek
+                    if (day in groupedByDay) {
+                        groupedByDay[day]?.add(zdt.toLocalTime() to title)
+                        foundAnyEvent = true
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return currentOrTemplate
+        }
+
+        if (!foundAnyEvent) return currentOrTemplate
+
+        val syncedSchedule = mutableMapOf<DayOfWeek, List<String>>()
+        for (day in workingDays) {
+            val events = groupedByDay[day].orEmpty().sortedBy { it.first }
+            val baseDay = currentOrTemplate[day] ?: List(7) { "-" }
+            val slots = MutableList(7) { idx -> baseDay.getOrElse(idx) { "-" } }
+
+            if (events.isNotEmpty()) {
+                // Очищаем слоты дня перед заполнением событиями из календаря
+                for (i in 0 until 7) slots[i] = "-"
+                events.take(7).forEachIndexed { idx, (_, title) ->
+                    slots[idx] = title
+                }
+            }
+            syncedSchedule[day] = slots
+        }
+
+        saveSchedule(context, syncedSchedule)
+        return syncedSchedule
+    }
+
+    /**
+     * Загружает расписание. Если включена автосинхронизация с календарём — пытается обновить из него.
+     */
     fun loadSchedule(context: Context): Map<DayOfWeek, List<String>> {
+        val settings = loadSettings(context)
+        if (settings.autoSyncCalendar && hasCalendarPermission(context)) {
+            return syncScheduleFromCalendar(context, settings.calendarId)
+        }
+        return loadLocalSchedule(context)
+    }
+
+    fun loadLocalSchedule(context: Context): Map<DayOfWeek, List<String>> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_SCHEDULE, null)
             ?: return schoolTemplate10G.mapValues { it.value.toMutableList() }
@@ -109,14 +280,7 @@ object ScheduleRepository {
             val root = JSONObject(raw)
             val result = mutableMapOf<DayOfWeek, List<String>>()
 
-            for (day in listOf(
-                DayOfWeek.MONDAY,
-                DayOfWeek.TUESDAY,
-                DayOfWeek.WEDNESDAY,
-                DayOfWeek.THURSDAY,
-                DayOfWeek.FRIDAY,
-                DayOfWeek.SATURDAY
-            )) {
+            for (day in workingDays) {
                 val fallback = schoolTemplate10G[day].orEmpty()
                 val arr = root.optJSONArray(day.name)
                 val lessons = if (arr != null) {
