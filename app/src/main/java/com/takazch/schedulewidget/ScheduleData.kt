@@ -2,10 +2,9 @@ package com.takazch.schedulewidget
 
 import android.content.Context
 import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
-import java.lang.reflect.Type
 import java.time.DayOfWeek
 import java.time.LocalTime
+import org.json.JSONObject
 
 data class BellPeriod(
     val lessonNumber: Int,
@@ -96,10 +95,11 @@ object ScheduleRepository {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_SCHEDULE, null)
             ?: return schoolTemplate10G.mapValues { it.value.toMutableList() }
+
         return try {
-            val type: Type = object : TypeToken>>() {}.type
-            val decoded: Map<String, List<String>> = gson.fromJson(raw, type)
+            val root = JSONObject(raw)
             val result = mutableMapOf<DayOfWeek, List<String>>()
+
             for (day in listOf(
                 DayOfWeek.MONDAY,
                 DayOfWeek.TUESDAY,
@@ -107,9 +107,14 @@ object ScheduleRepository {
                 DayOfWeek.THURSDAY,
                 DayOfWeek.FRIDAY
             )) {
-                val lessons = decoded[day.name] ?: schoolTemplate10G[day].orEmpty()
-                val padded = MutableList(7) { idx -> lessons.getOrElse(idx) { "-" } }
-                result[day] = padded
+                val fallback = schoolTemplate10G[day].orEmpty()
+                val arr = root.optJSONArray(day.name)
+                val lessons = if (arr != null) {
+                    List(arr.length()) { idx -> arr.optString(idx, "-").ifBlank { "-" } }
+                } else {
+                    fallback
+                }
+                result[day] = MutableList(7) { idx -> lessons.getOrElse(idx) { "-" } }
             }
             result
         } catch (_: Exception) {
