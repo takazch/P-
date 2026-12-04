@@ -1,8 +1,11 @@
 package com.takazch.schedulewidget
 
+import android.Manifest
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +29,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -35,6 +39,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -63,8 +68,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 import java.time.DayOfWeek
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,7 +95,8 @@ private val schoolDays = listOf(
     DayOption(DayOfWeek.TUESDAY, "ВТ", "Вторник"),
     DayOption(DayOfWeek.WEDNESDAY, "СР", "Среда"),
     DayOption(DayOfWeek.THURSDAY, "ЧТ", "Четверг"),
-    DayOption(DayOfWeek.FRIDAY, "ПТ", "Пятница")
+    DayOption(DayOfWeek.FRIDAY, "ПТ", "Пятница"),
+    DayOption(DayOfWeek.SATURDAY, "СБ", "Суббота")
 )
 
 private val presetAccents = listOf(
@@ -145,13 +151,15 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
     val scheduleState = remember {
         mutableStateMapOf<DayOfWeek, List<String>>().apply {
             for (opt in schoolDays) {
-                put(opt.day, loadedSchedule[opt.day]?.toMutableList() ?: MutableList(7) { "—" })
+                put(opt.day, loadedSchedule[opt.day]?.toMutableList() ?: MutableList(7) { "-" })
             }
         }
     }
 
     var isDarkTheme by remember { mutableStateOf(loadedSettings.isDarkTheme) }
     var accentHex by remember { mutableStateOf(loadedSettings.accentHex) }
+    var autoSyncCalendar by remember { mutableStateOf(loadedSettings.autoSyncCalendar) }
+    var calendarId by remember { mutableStateOf(loadedSettings.calendarId) }
 
     var bgHex by remember { mutableStateOf(loadedSettings.colors.bgHex) }
     var statusHex by remember { mutableStateOf(loadedSettings.colors.statusHex) }
@@ -159,9 +167,18 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
     var timerHex by remember { mutableStateOf(loadedSettings.colors.timerHex) }
     var nextHex by remember { mutableStateOf(loadedSettings.colors.nextHex) }
 
-    fun persistAll(message: String) {
+    fun applyMapToState(map: Map<DayOfWeek, List<String>>) {
+        for (opt in schoolDays) {
+            val dayLessons = map[opt.day].orEmpty()
+            scheduleState[opt.day] = MutableList(7) { idx ->
+                dayLessons.getOrElse(idx) { "-" }.ifBlank { "-" }
+            }
+        }
+    }
+
+    fun persistAll(message: String, overrideAutoSync: Boolean = autoSyncCalendar) {
         val cleanMap = scheduleState.mapValues { entry ->
-            List(7) { idx -> entry.value.getOrElse(idx) { "—" }.ifBlank { "—" } }
+            List(7) { idx -> entry.value.getOrElse(idx) { "-" }.ifBlank { "-" } }
         }
         ScheduleRepository.saveSchedule(context, cleanMap)
         ScheduleRepository.saveSettings(
@@ -175,12 +192,34 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                     titleHex = titleHex.trim(),
                     timerHex = timerHex.trim(),
                     nextHex = nextHex.trim()
-                )
+                ),
+                autoSyncCalendar = overrideAutoSync,
+                calendarId = calendarId
             )
         )
         onSyncWidget()
         scope.launch {
             snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    fun syncFromCalendarNow() {
+        val synced = ScheduleRepository.syncScheduleFromCalendar(context, calendarId)
+        applyMapToState(synced)
+        persistAll("Синхронизировано с календарём", overrideAutoSync = autoSyncCalendar)
+    }
+
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            autoSyncCalendar = true
+            val synced = ScheduleRepository.syncScheduleFromCalendar(context, calendarId)
+            applyMapToState(synced)
+            persistAll("Автосинхронизация с календарём включена", overrideAutoSync = true)
+        } else {
+            autoSyncCalendar = false
+            persistAll("Доступ к календарю не выдан", overrideAutoSync = false)
         }
     }
 
@@ -195,8 +234,14 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                         )
                     },
                     actions = {
-                        androidx.compose.material3.IconButton(
-                            onClick = { persistAll("Виджет обновлён") }
+                        IconButton(
+                            onClick = {
+                                if (autoSyncCalendar && ScheduleRepository.hasCalendarPermission(context)) {
+                                    syncFromCalendarNow()
+                                } else {
+                                    persistAll("Виджет обновлён")
+                                }
+                            }
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = "Обновить виджет")
                         }
@@ -223,7 +268,7 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
         ) { innerPadding ->
             if (selectedTab == 0) {
                 val activeDay = schoolDays[selectedDayIndex]
-                val currentDayLessons = scheduleState[activeDay.day] ?: List(7) { "—" }
+                val currentDayLessons = scheduleState[activeDay.day] ?: List(7) { "-" }
 
                 Column(
                     modifier = Modifier
@@ -234,7 +279,7 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         schoolDays.forEachIndexed { index, option ->
                             FilterChip(
@@ -265,8 +310,8 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                         OutlinedButton(
                             onClick = {
                                 val templateList = ScheduleRepository.schoolTemplate10G[activeDay.day]
-                                    ?: List(7) { "—" }
-                                scheduleState[activeDay.day] = templateList.toList()
+                                    ?: List(7) { "-" }
+                                scheduleState[activeDay.day] = templateList.toMutableList()
                             }
                         ) {
                             Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -282,7 +327,7 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         itemsIndexed(ScheduleRepository.defaultBells) { idx, bell ->
-                            val lessonValue = currentDayLessons.getOrElse(idx) { "—" }
+                            val lessonValue = currentDayLessons.getOrElse(idx) { "-" }
                             Card(
                                 colors = CardDefaults.cardColors(
                                     containerColor = MaterialTheme.colorScheme.surface
@@ -291,7 +336,7 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text(
-                                        text = "Урок ${bell.lessonNumber} • ${bell.start}–${bell.end}",
+                                        text = "Урок ${bell.lessonNumber} • ${bell.start}-${bell.end}",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.Bold
@@ -305,7 +350,7 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                                             scheduleState[activeDay.day] = updatedList
                                         },
                                         singleLine = true,
-                                        placeholder = { Text("Название предмета или —") },
+                                        placeholder = { Text("Название предмета или -") },
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                 }
@@ -339,6 +384,64 @@ fun ScheduleApp(onSyncWidget: () -> Unit) {
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Text(
+                                    text = "Календарь и синхронизация",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Автосинхронизация с календарём")
+                                    Switch(
+                                        checked = autoSyncCalendar,
+                                        onCheckedChange = { enabled ->
+                                            if (enabled) {
+                                                if (ScheduleRepository.hasCalendarPermission(context)) {
+                                                    autoSyncCalendar = true
+                                                    syncFromCalendarNow()
+                                                } else {
+                                                    calendarPermissionLauncher.launch(
+                                                        Manifest.permission.READ_CALENDAR
+                                                    )
+                                                }
+                                            } else {
+                                                autoSyncCalendar = false
+                                                persistAll("Автосинхронизация выключена", overrideAutoSync = false)
+                                            }
+                                        }
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        if (ScheduleRepository.hasCalendarPermission(context)) {
+                                            syncFromCalendarNow()
+                                        } else {
+                                            calendarPermissionLauncher.launch(
+                                                Manifest.permission.READ_CALENDAR
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Sync, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Синхронизировать сейчас")
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
