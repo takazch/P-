@@ -3,6 +3,7 @@ package com.takazch.schedulewidget
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import java.lang.reflect.Type
 import java.time.DayOfWeek
 import java.time.LocalTime
 
@@ -58,7 +59,7 @@ object ScheduleRepository {
             "Обществознание",
             "Химия",
             "Английский язык",
-            "—"
+            "-"
         ),
         DayOfWeek.WEDNESDAY to listOf(
             "Алгебра",
@@ -67,7 +68,7 @@ object ScheduleRepository {
             "Осетинский язык",
             "География",
             "Физкультура",
-            "—"
+            "-"
         ),
         DayOfWeek.THURSDAY to listOf(
             "Геометрия",
@@ -76,7 +77,7 @@ object ScheduleRepository {
             "Физика",
             "Вероятность и статистика",
             "Обществознание",
-            "—"
+            "-"
         ),
         DayOfWeek.FRIDAY to listOf(
             "Алгебра",
@@ -85,7 +86,7 @@ object ScheduleRepository {
             "История",
             "Осетинский язык",
             "Информатика",
-            "—"
+            "-"
         )
     )
 
@@ -93,9 +94,10 @@ object ScheduleRepository {
 
     fun loadSchedule(context: Context): Map<DayOfWeek, List<String>> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_SCHEDULE, null) ?: return schoolTemplate10G.mapValues { it.value.toMutableList() }
+        val raw = prefs.getString(KEY_SCHEDULE, null)
+            ?: return schoolTemplate10G.mapValues { it.value.toMutableList() }
         return try {
-            val type = object : TypeToken>>() {}.type
+            val type: Type = object : TypeToken>>() {}.type
             val decoded: Map<String, List<String>> = gson.fromJson(raw, type)
             val result = mutableMapOf<DayOfWeek, List<String>>()
             for (day in listOf(
@@ -106,12 +108,12 @@ object ScheduleRepository {
                 DayOfWeek.FRIDAY
             )) {
                 val lessons = decoded[day.name] ?: schoolTemplate10G[day].orEmpty()
-                val padded = MutableList(7) { idx -> lessons.getOrElse(idx) { "—" } }
+                val padded = MutableList(7) { idx -> lessons.getOrElse(idx) { "-" } }
                 result[day] = padded
             }
             result
         } catch (_: Exception) {
-            schoolTemplate10G
+            schoolTemplate10G.mapValues { it.value.toMutableList() }
         }
     }
 
