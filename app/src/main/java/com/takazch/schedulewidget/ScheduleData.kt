@@ -86,6 +86,15 @@ object ScheduleRepository {
             "Осетинский язык",
             "Информатика",
             "-"
+        ),
+        DayOfWeek.SATURDAY to listOf(
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-"
         )
     )
 
@@ -105,7 +114,8 @@ object ScheduleRepository {
                 DayOfWeek.TUESDAY,
                 DayOfWeek.WEDNESDAY,
                 DayOfWeek.THURSDAY,
-                DayOfWeek.FRIDAY
+                DayOfWeek.FRIDAY,
+                DayOfWeek.SATURDAY
             )) {
                 val fallback = schoolTemplate10G[day].orEmpty()
                 val arr = root.optJSONArray(day.name)
